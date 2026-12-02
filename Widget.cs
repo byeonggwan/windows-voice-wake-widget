@@ -70,8 +70,11 @@ namespace VoiceWakeWidget
 
         readonly DispatcherTimer guardTimer;
         readonly string keywordsFile;
+        readonly string logFile;
         readonly string modelDir;
         readonly ImageSource agyIcon;
+        readonly object logLock = new object();
+        FileSystemWatcher kwWatcher;
 
         WakeEngine engine;
         bool wakeEnabled = true;
@@ -84,6 +87,11 @@ namespace VoiceWakeWidget
         double micLevel;
         Border levelFill;
 
+        protected override UpdateSource Updates
+        {
+            get { return new UpdateSource("byeonggwan", "windows-voice-wake-widget", "VoiceWakeWidget.exe"); }
+        }
+
         public VoiceWakeWindow() : base("VoiceWakeWidget", "Antigravity Voice")
         {
             AnchorRight = true;
@@ -92,6 +100,7 @@ namespace VoiceWakeWidget
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             modelDir = IOPath.Combine(baseDir, "model");
             keywordsFile = IOPath.Combine(Settings.Dir, "keywords.txt");
+            logFile = IOPath.Combine(Settings.Dir, "wake.log");
             EnsureKeywordsFile(baseDir);
 
             wakeEnabled = Settings.Get("wake_enabled", "1") != "0";
@@ -150,9 +159,53 @@ namespace VoiceWakeWidget
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool DestroyIcon(IntPtr hIcon);
 
+        void WriteLog(string msg)
+        {
+            try
+            {
+                lock (logLock)
+                {
+                    Directory.CreateDirectory(Settings.Dir);
+                    if (File.Exists(logFile) && new FileInfo(logFile).Length > 262144)
+                    {
+                        var lines = File.ReadAllLines(logFile);
+                        int skip = Math.Max(0, lines.Length - 200);
+                        var keep = new string[lines.Length - skip];
+                        Array.Copy(lines, skip, keep, 0, keep.Length);
+                        File.WriteAllLines(logFile, keep, System.Text.Encoding.UTF8);
+                    }
+                    File.AppendAllText(logFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + msg + Environment.NewLine, System.Text.Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
         void StartEngine()
         {
-            engine = new WakeEngine(modelDir, keywordsFile);
+            WriteLog("Widget started (v" + AppInfo.Version + ", wake=" + wakeEnabled + ", pauseOnCall=" + pauseOnCall + ", target=" + targetMode + ")");
+            ReloadEngine();
+            try
+            {
+                kwWatcher = new FileSystemWatcher(Settings.Dir, "keywords.txt")
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime
+                };
+                kwWatcher.Changed += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    WriteLog("keywords.txt changed; reloading engine...");
+                    ReloadEngine();
+                }));
+                kwWatcher.EnableRaisingEvents = true;
+            }
+            catch { }
+            guardTimer.Start();
+            Render();
+        }
+
+        void ReloadEngine()
+        {
+            if (engine != null) { engine.Dispose(); engine = null; }
+            engine = new WakeEngine(modelDir, keywordsFile, WriteLog);
             engine.KeywordDetected += OnKeywordDetected;
             engine.AudioLevelChanged += OnAudioLevelChanged;
             engine.ErrorOccurred += msg =>
@@ -165,14 +218,15 @@ namespace VoiceWakeWidget
                 }));
             };
             PollAudioGuard();
-            guardTimer.Start();
             Render();
         }
 
         void StopEngine()
         {
             guardTimer.Stop();
+            if (kwWatcher != null) { kwWatcher.Dispose(); kwWatcher = null; }
             if (engine != null) { engine.Dispose(); engine = null; }
+            WriteLog("Widget stopped");
         }
 
         void PollAudioGuard()
@@ -180,6 +234,10 @@ namespace VoiceWakeWidget
             string conflict = pauseOnCall ? AudioGuard.ActiveMicOwner(pauseOnAnyMic) : null;
             bool shouldCapture = wakeEnabled && string.IsNullOrEmpty(conflict);
             bool changed = (conflict != pausedByApp);
+            if (changed)
+            {
+                WriteLog(string.IsNullOrEmpty(conflict) ? "AudioGuard resumed (no active voice app)" : "AudioGuard paused by: " + conflict);
+            }
             pausedByApp = conflict;
             if (engine != null) engine.SetCapturing(shouldCapture);
             if (statusBanner != null && DateTime.UtcNow >= bannerUntilUtc)
@@ -217,10 +275,12 @@ namespace VoiceWakeWidget
         void TriggerVoiceMode()
         {
             string mode = targetMode;
+            WriteLog("TriggerVoiceMode (mode=" + mode + ")");
             if (engine != null) engine.SetCapturing(false);
             new Thread(() =>
             {
                 string msg = VoiceLauncher.Launch(mode);
+                WriteLog("Launch result: " + msg);
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     statusBanner = msg;
@@ -315,7 +375,7 @@ namespace VoiceWakeWidget
             else
             {
                 dotCol = listenCol;
-                stateText = "대기 중 · \"자비스\" / \"헤이 자비스\"";
+                stateText = "대기 중 · \"헤이 안티\"";
                 subText = (pauseOnCall ? "통화 시 자동 일시정지 켜짐 · " : "") + (targetMode == "cli" ? "CLI 모드" : "앱 모드");
             }
 
@@ -365,10 +425,11 @@ namespace VoiceWakeWidget
         protected override void AddMenuItems(ContextMenu m)
         {
             m.Items.Add(Item("음성 모드 바로 시작", TriggerVoiceMode));
-            m.Items.Add(Check("음성 호출 대기 (\"자비스\")", wakeEnabled, on =>
+            m.Items.Add(Check("음성 호출 대기 (\"헤이 안티\")", wakeEnabled, on =>
             {
                 wakeEnabled = on;
                 Settings.Set("wake_enabled", on ? "1" : "0");
+                WriteLog("wake_enabled=" + on);
                 PollAudioGuard();
                 Render();
             }));
@@ -405,6 +466,15 @@ namespace VoiceWakeWidget
             m.Items.Add(Item("호출어 파일 열기 (keywords.txt)", () =>
             {
                 try { Process.Start(new ProcessStartInfo("notepad.exe", "\"" + keywordsFile + "\"") { UseShellExecute = true }); }
+                catch { }
+            }));
+            m.Items.Add(Item("로그 파일 열기 (wake.log)", () =>
+            {
+                try
+                {
+                    if (!File.Exists(logFile)) WriteLog("Log opened");
+                    Process.Start(new ProcessStartInfo("notepad.exe", "\"" + logFile + "\"") { UseShellExecute = true });
+                }
                 catch { }
             }));
         }

@@ -174,14 +174,22 @@ namespace VoiceWakeWidget
         public event Action<string> KeywordDetected;
         public event Action<double> AudioLevelChanged;
         public event Action<string> ErrorOccurred;
+        public event Action<string> LogMessage;
 
         public bool IsLoaded { get { return spotter != IntPtr.Zero; } }
         public string LoadError { get; private set; }
 
-        public WakeEngine(string modelDir, string keywordsFile)
+        void Log(string msg)
+        {
+            var cb = LogMessage;
+            if (cb != null) cb(msg);
+        }
+
+        public WakeEngine(string modelDir, string keywordsFile, Action<string> logger = null)
         {
             this.modelDir = modelDir;
             this.keywordsFile = keywordsFile;
+            if (logger != null) LogMessage += logger;
             InitSpotter();
         }
 
@@ -255,11 +263,17 @@ namespace VoiceWakeWidget
                 if (stream == IntPtr.Zero)
                 {
                     LoadError = "SherpaOnnxCreateKeywordStream 생성 실패";
+                    Log("ERROR: " + LoadError);
+                }
+                else
+                {
+                    Log("KWS engine loaded (" + Path.GetFileName(encoder) + ", keywords=" + Path.GetFileName(keywordsFile) + ")");
                 }
             }
             catch (Exception ex)
             {
                 LoadError = ex.Message;
+                Log("ERROR InitSpotter: " + ex.Message);
             }
         }
 
@@ -410,11 +424,14 @@ namespace VoiceWakeWidget
                 uint rc = WinMM.waveInOpen(out hWaveIn, WinMM.WAVE_MAPPER, ref fmt, ev.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, WinMM.CALLBACK_EVENT);
                 if (rc != 0)
                 {
+                    string m = "마이크를 열 수 없습니다 (code " + rc + ")";
+                    Log("ERROR: " + m);
                     var err = ErrorOccurred;
-                    if (err != null) err("마이크를 열 수 없습니다 (code " + rc + ")");
+                    if (err != null) err(m);
                     Thread.Sleep(2000);
                     return;
                 }
+                Log("Mic capture started (16kHz mono)");
 
                 for (int i = 0; i < bufCount; i++)
                 {
@@ -435,6 +452,8 @@ namespace VoiceWakeWidget
 
                 var pcm = new short[chunkSamples];
                 var flt = new float[chunkSamples];
+                double peakRms = 0;
+                var lastStatUtc = DateTime.UtcNow;
 
                 while (!stopRequested && captureEnabled)
                 {
@@ -459,10 +478,17 @@ namespace VoiceWakeWidget
                                 sumSq += f * f;
                             }
                             double rms = Math.Sqrt(sumSq / nSamples);
+                            if (rms > peakRms) peakRms = rms;
                             var lvl = AudioLevelChanged;
                             if (lvl != null) lvl(Math.Min(1.0, rms * 8.0));
 
-                            // Only run neural decoding when mic has non-trivial audio or keep feeding silently
+                            if ((DateTime.UtcNow - lastStatUtc).TotalSeconds >= 10.0)
+                            {
+                                Log(string.Format("Listening heartbeat | peak_rms={0:F4}", peakRms));
+                                peakRms = 0;
+                                lastStatUtc = DateTime.UtcNow;
+                            }
+
                             SherpaNative.SherpaOnnxOnlineStreamAcceptWaveform(stream, sampleRate, flt, nSamples);
                             while (SherpaNative.SherpaOnnxIsKeywordStreamReady(spotter, stream) != 0)
                             {
@@ -471,6 +497,7 @@ namespace VoiceWakeWidget
                                 if (!string.IsNullOrEmpty(kw))
                                 {
                                     SherpaNative.SherpaOnnxResetKeywordStream(spotter, stream);
+                                    Log("DETECTED keyword: " + kw);
                                     if ((DateTime.UtcNow - lastTriggerUtc).TotalSeconds >= 4.0)
                                     {
                                         lastTriggerUtc = DateTime.UtcNow;
@@ -491,6 +518,7 @@ namespace VoiceWakeWidget
             }
             catch (Exception ex)
             {
+                Log("ERROR Capture: " + ex.Message);
                 var err = ErrorOccurred;
                 if (err != null) err(ex.Message);
             }
@@ -498,6 +526,7 @@ namespace VoiceWakeWidget
             {
                 if (hWaveIn != IntPtr.Zero)
                 {
+                    Log("Mic capture stopped");
                     try { WinMM.waveInStop(hWaveIn); } catch { }
                     try { WinMM.waveInReset(hWaveIn); } catch { }
                     for (int i = 0; i < bufCount; i++)
