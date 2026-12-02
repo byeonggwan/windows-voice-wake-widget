@@ -74,13 +74,15 @@ namespace VoiceWakeWidget
         {
             try
             {
+                bool coldStart = false;
                 IntPtr hwnd = FindAntigravityWindow();
                 if (hwnd == IntPtr.Zero)
                 {
+                    coldStart = true;
                     if (File.Exists(AntigravityExe))
                     {
                         Process.Start(new ProcessStartInfo(AntigravityExe) { UseShellExecute = true });
-                        for (int i = 0; i < 20 && hwnd == IntPtr.Zero; i++)
+                        for (int i = 0; i < 40 && hwnd == IntPtr.Zero; i++)
                         {
                             Thread.Sleep(300);
                             hwnd = FindAntigravityWindow();
@@ -96,12 +98,25 @@ namespace VoiceWakeWidget
 
                 if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
-                Thread.Sleep(250);
 
-                if (TryClickVoiceButton(hwnd))
-                    return "Antigravity 앱 음성 모드 시작됨";
+                // Cold-starting Electron (or restoring from tray) takes a few seconds before the chat UI
+                // and Start Voice mode button render. Poll until the button appears and can be invoked.
+                int maxAttempts = coldStart ? 30 : 12;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
+                {
+                    Thread.Sleep(attempt == 0 ? 300 : 500);
+                    IntPtr cur = FindAntigravityWindow();
+                    if (cur != IntPtr.Zero)
+                    {
+                        hwnd = cur;
+                        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                        if (attempt == 0 || attempt == 4) SetForegroundWindow(hwnd);
+                    }
+                    if (TryClickVoiceButton(hwnd))
+                        return "Antigravity 앱 음성 모드 시작됨";
+                }
 
-                return "Antigravity 창 활성화됨 (음성 버튼을 확인해 주세요)";
+                return "Antigravity 창 활성화됨 (음성 버튼을 찾지 못했어요)";
             }
             catch (Exception ex)
             {

@@ -84,6 +84,7 @@ namespace VoiceWakeWidget
         string pausedByApp;
         string statusBanner;
         DateTime bannerUntilUtc = DateTime.MinValue;
+        volatile bool launching;
         double micLevel;
         Border levelFill;
 
@@ -231,6 +232,7 @@ namespace VoiceWakeWidget
 
         void PollAudioGuard()
         {
+            if (launching) return;
             string conflict = pauseOnCall ? AudioGuard.ActiveMicOwner(pauseOnAnyMic) : null;
             bool shouldCapture = wakeEnabled && string.IsNullOrEmpty(conflict);
             bool changed = (conflict != pausedByApp);
@@ -274,6 +276,8 @@ namespace VoiceWakeWidget
 
         void TriggerVoiceMode()
         {
+            if (launching) return;
+            launching = true;
             string mode = targetMode;
             WriteLog("TriggerVoiceMode (mode=" + mode + ")");
             if (engine != null) engine.SetCapturing(false);
@@ -283,8 +287,10 @@ namespace VoiceWakeWidget
                 WriteLog("Launch result: " + msg);
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    launching = false;
                     statusBanner = msg;
                     bannerUntilUtc = DateTime.UtcNow.AddSeconds(5);
+                    PollAudioGuard();
                     Render();
                 }));
             }) { IsBackground = true }.Start();
